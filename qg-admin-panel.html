@@ -1292,6 +1292,7 @@ async function loadMoreAdminPosts() {
 
   try {
     const params = new URLSearchParams({ limit: '20' });
+    if (_fsQuery) params.set('search', _fsQuery);
     if (_adminNextCursor) params.set('before', _adminNextCursor);
     const resp = await API.get(`/api/posts?${params.toString()}`);
     const posts = resp.posts || [];
@@ -1302,7 +1303,8 @@ async function loadMoreAdminPosts() {
     const countEl = document.getElementById('postCount');
     if (countEl) countEl.textContent = `${_cachedPosts.length} post${_cachedPosts.length !== 1 ? 's' : ''}${_adminHasMore ? '+' : ''}`;
 
-    posts.forEach(post => feed.insertBefore(createAdminPostCardElement(post), document.getElementById('adminLoadMoreBtn')));
+    posts.forEach(post => { const c = createAdminPostCardElement(post); _fsHighlight(c); feed.insertBefore(c, document.getElementById('adminLoadMoreBtn')); });
+    if (_fsQuery) _fsStatus(`${_cachedPosts.length} result${_cachedPosts.length !== 1 ? 's' : ''}${_adminHasMore ? '+' : ''} for “${_fsQuery}”`);
   } catch (e) {
     console.warn('loadMoreAdminPosts failed:', e.message);
   } finally {
@@ -1329,12 +1331,15 @@ async function renderAdminFeed() {
   // Reset pagination state — always a fresh load from page 1
   _adminNextCursor = null;
   _adminHasMore = false;
+  const myQuery = _fsQuery, ticket = ++_renderTicket;
 
   try {
+    const url = '/api/posts?limit=20' + (myQuery ? '&search=' + encodeURIComponent(myQuery) : '');
     const [pinnedResp, pageResp] = await Promise.all([
-      API.get('/api/posts/pinned').catch(() => []),
-      API.get('/api/posts?limit=20')
+      myQuery ? Promise.resolve([]) : API.get('/api/posts/pinned').catch(() => []),
+      API.get(url)
     ]);
+    if (ticket !== _renderTicket) return;           // a newer search/refresh started — drop this stale answer
     _adminPinned = Array.isArray(pinnedResp) ? pinnedResp : [];
     const page = pageResp || { posts: [], hasMore: false };
     _adminHasMore = page.hasMore;
@@ -1344,78 +1349,54 @@ async function renderAdminFeed() {
     renderNotifyBar();
     const totalKnown = _cachedPosts.length;
     if (countEl) countEl.textContent = `${totalKnown} post${totalKnown !== 1 ? 's' : ''}${_adminHasMore ? '+' : ''}`;
+    _fsStatus(myQuery ? (totalKnown ? `${totalKnown} result${totalKnown !== 1 ? 's' : ''}${_adminHasMore ? '+' : ''} for “${myQuery}”` : '') : '');
 
-    if (!_cachedPosts.length) { feed.innerHTML = '<div class="empty-msg">No posts yet. Publish your first update!</div>'; return; }
+    if (!_cachedPosts.length) {
+      feed.innerHTML = myQuery ? `<div class="empty-msg">No posts match “${escapeHtml(myQuery)}”.</div>` : '<div class="empty-msg">No posts yet. Publish your first update!</div>';
+      return;
+    }
 
     feed.innerHTML = '';
-    _cachedPosts.forEach(post => feed.appendChild(createAdminPostCardElement(post)));
+    const frag = document.createDocumentFragment();
+    _cachedPosts.forEach(post => { const c = createAdminPostCardElement(post); _fsHighlight(c); frag.appendChild(c); });
+    feed.appendChild(frag);
     renderAdminLoadMoreButton(feed);
-    if (_fsQuery.trim()) { applyAdminSearch(); _fsLoadEverything(); }
   } catch (e) {
+    if (ticket !== _renderTicket) return;
     feed.innerHTML = `<div class="empty-msg" style="color:var(--red)">⚠ Could not load posts.<br><small>${escapeHtml(e.message)}</small></div>`;
   }
 }
+let _renderTicket = 0;
 
-
-/* ── SEARCH / FILTER POSTS ── */
-let _fsQuery = '', _fsLoading = false;
-function _fsNorm(t){ return String(t||'').toLowerCase(); }
-function _fsMatches(post, terms){
-  const hay = _fsNorm([post.text, post.tag, post.tagEmoji, post.date, post.time, (post.media||[]).map(m=>m.type).join(' ')].join(' '));
-  return terms.every(t => hay.includes(t));
-}
-function _fsClearMarks(el){ el.querySelectorAll('mark.fs-hit').forEach(m => m.replaceWith(document.createTextNode(m.textContent))); el.normalize(); }
-function _fsMark(el, terms){
+/* ── SEARCH POSTS (done by the server — fast on any number of posts) ──
+   Typing searches the whole database for posts containing ALL the words (text, tag or date). Results arrive 20 at a
+   time with the normal "load more" / infinite scroll. Clearing the box returns to the normal list. */
+let _fsQuery = '';
+function _fsTerms() { return _fsQuery.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6); }
+function _fsMark(el, terms) {
+  if (!terms.length) return;
+  const esc = t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp('(' + terms.map(t => esc(escapeHtml(t))).join('|') + ')', 'gi');
   const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), nodes = [];
   while (w.nextNode()) nodes.push(w.currentNode);
-  const re = new RegExp('(' + terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|') + ')', 'gi');
   nodes.forEach(n => {
-    if (!re.test(n.nodeValue)) { re.lastIndex = 0; return; }
+    const html = escapeHtml(n.nodeValue);
+    if (!re.test(html)) { re.lastIndex = 0; return; }
     re.lastIndex = 0;
     const span = document.createElement('span');
-    span.innerHTML = escapeHtml(n.nodeValue).replace(new RegExp('(' + terms.map(t => escapeHtml(t).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|') + ')', 'gi'), '<mark class="fs-hit">$1</mark>');
+    span.innerHTML = html.replace(re, '<mark class="fs-hit">$1</mark>');
     n.replaceWith(...span.childNodes);
   });
 }
-function applyAdminSearch(){
-  const feed = document.getElementById('adminFeed'), st = document.getElementById('feedSearchStatus');
-  const terms = _fsNorm(_fsQuery).split(/\s+/).filter(Boolean);
-  document.getElementById('feedSearch').classList.toggle('has-q', !!_fsQuery);
-  feed.querySelectorAll('.fs-none').forEach(n => n.remove());
-  let shown = 0;
-  const byId = new Map((_cachedPosts||[]).map(p => [String(p.id), p]));
-  feed.querySelectorAll('.pcard').forEach(card => {
-    const post = byId.get(card.id.replace('post-',''));
-    _fsClearMarks(card.querySelector('.pbody') || card);
-    const ok = !terms.length || (post && _fsMatches(post, terms));
-    card.classList.toggle('fs-hide', !ok);
-    if (ok) { shown++; if (terms.length) { const b = card.querySelector('.pbody'); if (b) _fsMark(b, terms); } }
-  });
-  if (terms.length && !shown && !_fsLoading) {
-    const d = document.createElement('div'); d.className = 'empty-msg fs-none';
-    d.textContent = 'No posts match “' + _fsQuery.trim() + '”.'; feed.insertBefore(d, feed.firstChild);
-  }
-  const total = (_cachedPosts||[]).length;
-  st.classList.toggle('on', !!terms.length);
-  st.textContent = terms.length ? (shown + ' of ' + total + ' loaded post' + (total !== 1 ? 's' : '') + ' match' + (shown === 1 ? 'es' : '') + (_fsLoading ? ' · searching older posts…' : '')) : '';
-}
-async function _fsLoadEverything(){
-  if (_fsLoading) return;
-  _fsLoading = true;
-  try {
-    for (let i = 0; i < 40 && _fsQuery.trim() && _adminHasMore && API.isOk(); i++) {
-      if (_adminLoadMoreLock) { await new Promise(r => setTimeout(r, 150)); continue; }
-      await loadMoreAdminPosts();
-      applyAdminSearch();
-    }
-  } finally { _fsLoading = false; applyAdminSearch(); }
-}
-(function(){
-  const inp = document.getElementById('feedSearchInput'), clr = document.getElementById('feedSearchClear');
+function _fsHighlight(card) { if (_fsQuery) { const b = card.querySelector('.pbody'); if (b) _fsMark(b, _fsTerms()); } }
+function _fsStatus(text) { const st = document.getElementById('feedSearchStatus'); st.textContent = text || ''; st.classList.toggle('on', !!text); }
+(function () {
+  const inp = document.getElementById('feedSearchInput'), clr = document.getElementById('feedSearchClear'), box = document.getElementById('feedSearch');
   let t = null;
-  inp.addEventListener('input', () => { _fsQuery = inp.value; clearTimeout(t); t = setTimeout(() => { applyAdminSearch(); if (_fsQuery.trim()) _fsLoadEverything(); }, 160); });
-  inp.addEventListener('keydown', e => { if (e.key === 'Escape') clr.click(); });
-  clr.addEventListener('click', () => { inp.value = ''; _fsQuery = ''; applyAdminSearch(); inp.focus(); });
+  const run = () => { _fsQuery = inp.value.trim(); box.classList.toggle('has-q', !!inp.value); renderAdminFeed(); };
+  inp.addEventListener('input', () => { box.classList.toggle('has-q', !!inp.value); clearTimeout(t); t = setTimeout(run, 300); });
+  inp.addEventListener('keydown', e => { if (e.key === 'Escape') clr.click(); else if (e.key === 'Enter') { clearTimeout(t); run(); } });
+  clr.addEventListener('click', () => { inp.value = ''; clearTimeout(t); run(); inp.focus(); });
 })();
 
 /* ════════════════════════════
