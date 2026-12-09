@@ -22,7 +22,7 @@ if(!config.adminPassword||INSECURE.includes(config.adminPassword)){console.error
 const DATA_DIR=path.join(__dirname,'data'),UPLOADS_DIR=path.join(__dirname,'uploads');
 [DATA_DIR,UPLOADS_DIR].forEach(d=>{if(!fs.existsSync(d))fs.mkdirSync(d,{recursive:true});});
 const db=new DatabaseSync(path.join(DATA_DIR,'quickgeo.db'));
-db.exec('PRAGMA journal_mode = WAL');db.exec('PRAGMA synchronous = NORMAL');
+db.exec('PRAGMA journal_mode = WAL');db.exec('PRAGMA synchronous = NORMAL');db.exec('PRAGMA temp_store = MEMORY');db.exec('PRAGMA cache_size = -20000');db.exec('PRAGMA mmap_size = 134217728');db.exec('PRAGMA busy_timeout = 5000');
 db.exec(`
 CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY,tag TEXT NOT NULL,tagEmoji TEXT DEFAULT '',text TEXT DEFAULT '',media TEXT DEFAULT '[]',replyTo TEXT DEFAULT NULL,reactions TEXT DEFAULT '{}',reactUsers TEXT DEFAULT '{}',pinned INTEGER DEFAULT 0,time TEXT,date TEXT,createdAt TEXT,editedAt TEXT DEFAULT NULL);
 CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY AUTOINCREMENT,emoji TEXT DEFAULT '📌',name TEXT UNIQUE NOT NULL);
@@ -51,19 +51,30 @@ const getPinnedPosts=()=>stmtPinned.all().map(parsePost);
    search: substring match on text/tag (case-insensitive via LIKE + COLLATE NOCASE default) */
 function getPostsPage({before, limit, category, search}) {
   limit = Math.min(Math.max(parseInt(limit)||20, 1), 100);
-  let sql = 'SELECT * FROM posts WHERE pinned = 0';
+  // Normal browsing hides pinned posts (they have their own endpoint); a search looks through ALL posts.
+  let sql = search ? 'SELECT * FROM posts WHERE 1=1' : 'SELECT * FROM posts WHERE pinned = 0';
   const params = [];
   if (before) { sql += ' AND id < ?'; params.push(Number(before)); }
   if (category) { sql += ' AND tag = ?'; params.push(category); }
-  if (search) { sql += ' AND (text LIKE ? OR tag LIKE ?)'; params.push(`%${search}%`, `%${search}%`); }
+  if (search) {
+    // every word must match somewhere in text / tag / date; % _ \ typed by the user are matched literally
+    const terms = String(search).toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
+    for (const t of terms) {
+      const like = '%' + t.replace(/[\\%_]/g, m => '\\' + m) + '%';
+      sql += " AND (text LIKE ? ESCAPE '\\' OR tag LIKE ? ESCAPE '\\' OR date LIKE ? ESCAPE '\\')";
+      params.push(like, like, like);
+    }
+  }
   sql += ' ORDER BY id DESC LIMIT ?';
   params.push(limit + 1); // fetch one extra to detect if there's a next page
   const rows = db.prepare(sql).all(...params);
   const hasMore = rows.length > limit;
   return { posts: rows.slice(0, limit).map(parsePost), hasMore };
 }
+let _pc={t:0,n:0};function cachedPostCount(){const now=Date.now();if(now-_pc.t>10000){_pc={t:now,n:db.prepare('SELECT COUNT(*) as n FROM posts').get().n};}return _pc.n;}
 const getCats=()=>db.prepare('SELECT emoji,name FROM categories ORDER BY id').all();
 setInterval(()=>db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now()),3600000);
+setInterval(()=>{try{db.exec('PRAGMA optimize');}catch{}},6*3600000);
 function createSession(){db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now());const t=crypto.randomBytes(32).toString('hex');db.prepare('INSERT INTO sessions(token,expires) VALUES(?,?)').run(t,Date.now()+config.sessionHours*3600000);return t;}
 function isValidSession(t){if(!t)return false;const r=db.prepare('SELECT expires FROM sessions WHERE token=?').get(t);if(!r)return false;if(r.expires<Date.now()){db.prepare('DELETE FROM sessions WHERE token=?').run(t);return false;}return true;}
 const storage=multer.diskStorage({destination:(req,file,cb)=>cb(null,UPLOADS_DIR),filename:(req,file,cb)=>{const ext=path.extname(file.originalname).toLowerCase();cb(null,`${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`);}});
@@ -290,7 +301,7 @@ function isAdminReq(req){const a=req.headers['authorization']||'';return a.start
 const publicPost=(p,admin)=>{const{reactUsers,...r}=p;if(!admin)delete r.notifiedAt;return r;}; // notifiedAt is admin-only info
 function adminOnly(req,res,next){const auth=req.headers['authorization']||'',tok=auth.startsWith('Bearer ')?auth.slice(7):'';if(!isValidSession(tok))return res.status(401).json({error:'Session expired. Please log in again.'});next();}
 app.get('/robots.txt',(req,res)=>res.type('text/plain').send('User-agent: *\nDisallow: /api/stream\nAllow: /\n'));
-app.get('/health',(req,res)=>res.json({status:'ok',server:'Quickgeo',version:'3.4.0',time:new Date().toISOString(),posts:db.prepare('SELECT COUNT(*) as n FROM posts').get().n,clients:sseClients.size,pushSubscribers:db.prepare('SELECT COUNT(*) as n FROM push_subscriptions').get().n,compression:{zstd:HAS_ZSTD,brotli:true,gzip:true}}));
+app.get('/health',(req,res)=>res.json({status:'ok',server:'Quickgeo',version:'3.4.0',time:new Date().toISOString(),posts:cachedPostCount(),clients:sseClients.size,pushSubscribers:db.prepare('SELECT COUNT(*) as n FROM push_subscriptions').get().n,compression:{zstd:HAS_ZSTD,brotli:true,gzip:true}}));
 app.get('/api/stream',(req,res)=>{res.setHeader('Content-Type','text/event-stream');res.setHeader('Cache-Control','no-cache');res.setHeader('Connection','keep-alive');res.setHeader('X-Accel-Buffering','no');res.flushHeaders();res.write('data: {"type":"connected"}\n\n');sseClients.add(res);const hb=setInterval(()=>{try{res.write(': ping\n\n');}catch{}},25000);req.on('close',()=>{clearInterval(hb);sseClients.delete(res);});});
 app.post('/api/upload',adminOnly,rateLimit('upload',30,10*60000),upload.single('file'),(req,res)=>{
   if(!req.file)return res.status(400).json({error:'No file received'});
